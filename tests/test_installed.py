@@ -1,13 +1,16 @@
-"""The add-on as Subtitld runs it: a process spoken to over stdio, transcribing for real.
+"""The frozen binary, unpacked from its release archive the way Subtitld installs it.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-By default the process is the source tree (`python -m whistle_addon`) with the
-assets from tools/fetch_assets.py. With WHISTLE_TEST_BINARY set it is that
-executable instead, which is how the release workflow runs these tests: on the
-frozen binary unpacked from the release zip the way Subtitld installs it, with
-nothing but the engine and weights inside its own bundle.
+$WHISTLE_TEST_BINARY names the binary; without it these tests skip. The
+release workflow sets it on every platform. The self-test loads audio.cpp
+from the bundle and runs Silero VAD. The tests marked `weights` transcribe a
+real recording and have a transcription cancelled, through the protocol,
+with ffmpeg on PATH; $WHISTLE_TEST_MODELS_DIR is the model cache (as $SUBTITLD_MODELS_DIR would
+be), where the models are fetched once:
+
+    WHISTLE_TEST_BINARY=... WHISTLE_TEST_MODELS_DIR=~/.cache/subtitld/models pytest tests/test_installed.py
 """
 
 from __future__ import annotations
@@ -17,124 +20,144 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from whistle_addon import __main__ as addon  # noqa: E402
-from whistle_addon.phrases import MAX_CHARS  # noqa: E402
+from whistle_addon import spec  # noqa: E402
 
-MANIFEST = json.loads((REPO_ROOT / 'manifest.json').read_text(encoding='utf-8'))
-SAMPLE = REPO_ROOT / 'tests' / 'data' / 'jfk.flac'
-SENTENCE = 'ask not what your country can do for you'
-BINARY = os.environ.get('WHISTLE_TEST_BINARY')
-ASSETS = Path(os.environ.get('WHISTLE_ADDON_ASSETS') or REPO_ROOT / 'build' / 'assets')
-HAVE_ASSETS = bool(BINARY) or ((ASSETS / addon._library_name()).is_file() and (ASSETS / 'whistle.cact').is_file())
-
-needs_assets = pytest.mark.skipif(not HAVE_ASSETS, reason='no engine or weights; run tools/fetch_assets.py')
-needs_ffmpeg = pytest.mark.skipif(shutil.which('ffmpeg') is None, reason='needs ffmpeg')
+ADDON_ID = 'whistle'
+JFK = Path(__file__).resolve().parent / 'data' / 'jfk.wav'
+BINARY = os.environ.get('WHISTLE_TEST_BINARY', '')
+MODELS = os.environ.get('WHISTLE_TEST_MODELS_DIR', '')
+pytestmark = pytest.mark.skipif(not BINARY, reason='WHISTLE_TEST_BINARY is not set')
+needs_models = pytest.mark.skipif(not shutil.which('ffmpeg') or not MODELS,
+                                  reason='no ffmpeg, or WHISTLE_TEST_MODELS_DIR is not set')
 
 
-def _command() -> tuple[list[str], dict]:
-    env = dict(os.environ)
-    if BINARY:
-        # The bundle's own assets and code, nothing from this checkout.
-        env.pop('WHISTLE_ADDON_ASSETS', None)
-        env.pop('PYTHONPATH', None)
-        return [BINARY], env
-    env['PYTHONPATH'] = str(REPO_ROOT)
-    env['WHISTLE_ADDON_ASSETS'] = str(ASSETS)
-    return [sys.executable, '-m', 'whistle_addon'], env
+class Addon:
+    """The binary on the protocol, with a watchdog so a hang fails instead of stalling CI."""
 
-
-class Session:
-    def __init__(self, cwd: Path):
-        command, env = _command()
-        self.proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.hello = self.recv()
-        self.send({'type': 'ready', 'host': 'subtitld', 'host_version': 'test', 'protocol': 1})
+    def __init__(self, tmp_path: Path, timeout: float):
+        env = dict(os.environ, SUBTITLD_TEMP_DIR=str(tmp_path),
+                   SUBTITLD_MODELS_DIR=MODELS or str(tmp_path / 'models'))
+        self.proc = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env)
+        self.timer = threading.Timer(timeout, self.proc.kill)
+        self.timer.start()
 
     def send(self, frame: dict) -> None:
-        self.proc.stdin.write((json.dumps(frame) + '\n').encode('utf-8'))
+        self.proc.stdin.write((json.dumps(frame) + '\n').encode())
         self.proc.stdin.flush()
 
-    def recv(self) -> dict:
+    def read(self) -> dict:
         line = self.proc.stdout.readline()
-        assert line, 'the add-on closed its output: ' + self.proc.stderr.read().decode('utf-8', 'replace')
+        assert line, 'the add-on closed its output (crashed or timed out)'
         return json.loads(line)
 
-    def request(self, req_id: str, params: dict) -> list[dict]:
-        """Every frame for one request, up to and including its terminal frame."""
-        self.send({'id': req_id, 'type': 'asr.transcribe', 'params': params})
-        frames = []
+    def until_terminal(self, req_id: str, on_progress=None) -> dict:
         while True:
-            frame = self.recv()
-            assert frame.get('id') == req_id, frame
-            frames.append(frame)
+            frame = self.read()
+            if frame.get('id') != req_id:
+                continue
             if frame['type'] in ('result', 'error'):
-                return frames
+                return frame
+            if on_progress is not None:
+                on_progress(frame)
 
-    def stop(self) -> int:
+    def close(self) -> int:
         try:
             self.send({'type': 'shutdown'})
+        except (BrokenPipeError, OSError):
+            pass
+        try:
             return self.proc.wait(timeout=15)
         finally:
-            if self.proc.poll() is None:
-                self.proc.kill()
+            self.timer.cancel()
+            self.proc.kill()
 
 
-@pytest.fixture
-def session(tmp_path):
-    running = Session(tmp_path)
-    yield running
-    running.stop()
+def test_version():
+    out = subprocess.run([BINARY, '--version'], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and out.stdout.startswith(f'{ADDON_ID}-addon ')
 
 
-def test_hello_names_this_release(session):
-    hello = session.hello
-    assert hello['type'] == 'hello'
-    assert hello['addon'] == MANIFEST['id']
-    assert hello['version'] == MANIFEST['version']
-    (capability,) = hello['capabilities']
-    assert capability['task'] == 'asr.transcribe'
-    assert capability['languages'] == MANIFEST['languages']
+def test_self_test_loads_audiocpp():
+    out = subprocess.run([BINARY, '--self-test'], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-2000:]
+    report = json.loads(out.stdout.strip().splitlines()[-1])
+    assert report['ok'] is True and report['runtime'].startswith('audio.cpp ')
+    assert {spec.ASR_FAMILY, spec.VAD_FAMILY} <= set(report['families'])
+    assert report['vad_spans'] >= 0
 
 
-@needs_assets
-@needs_ffmpeg
-def test_transcribes_the_sample(session):
-    frames = session.request('t1', {'audio_path': str(SAMPLE), 'language': 'en-us',
-                                    'options': {'keywords': 'Kennedy, Americans'}})
-    progress = [f['value'] for f in frames if f['type'] == 'progress']
-    assert progress == sorted(progress) and progress[-1] == 1.0
-    result = frames[-1]
-    assert result['type'] == 'result', result
-    data = result['data']
-    assert data['model'] == 'whistle'
-    assert data['language'] == 'en'
-    assert 10.0 < data['duration_sec'] < 12.0
-    segments = data['segments']
-    assert segments and segments[0]['text'].startswith('And so')
-    assert all(s['end'] > s['start'] and len(s['text']) <= MAX_CHARS for s in segments)
-    assert SENTENCE in ' '.join(s['text'].lower() for s in segments)
+def test_handshake_and_refusals(tmp_path):
+    addon = Addon(tmp_path, timeout=120)
+    try:
+        hello = addon.read()
+        assert hello['type'] == 'hello' and hello['addon'] == ADDON_ID
+        assert [c['task'] for c in hello['capabilities']] == ['asr.transcribe']
+        addon.send({'type': 'ready', 'host': 'test'})
+        addon.send({'id': 'a', 'type': 'asr.transcribe', 'params': {'audio_path': str(tmp_path / 'none.wav')}})
+        assert addon.until_terminal('a')['code'] == 'bad_params'
+        addon.send({'id': 'b', 'type': 'asr.transcribe',
+                    'params': {'audio_path': str(JFK), 'language': 'pt'}})
+        assert addon.until_terminal('b')['code'] == 'unsupported_language'
+    finally:
+        assert addon.close() == 0
 
 
-@needs_assets
-@needs_ffmpeg
-def test_detects_the_language_when_the_project_names_none(session):
-    result = session.request('t2', {'audio_path': str(SAMPLE), 'language': ''})[-1]
-    assert result['type'] == 'result', result
-    assert result['data']['language'] == 'en'
+@pytest.mark.weights
+@needs_models
+def test_transcribes_and_detects_the_language(tmp_path):
+    addon = Addon(tmp_path, timeout=3600)
+    try:
+        addon.read()
+        addon.send({'id': 'a', 'type': 'asr.transcribe',
+                    'params': {'audio_path': str(JFK), 'language': '', 'options': {}}})
+        result = addon.until_terminal('a')
+        assert result['type'] == 'result', result
+        assert result['data']['language'] == 'en' and result['data']['model'] == 'whistle'
+        text = ' '.join(s['text'] for s in result['data']['segments']).lower()
+        assert 'ask not what your country can do for you' in text.replace(',', '').replace(';', '')
+        first = result['data']['segments'][0]
+        assert first['words'][0]['text'].lower().startswith('and') and first['start'] < 1.0
+        last = result['data']['segments'][-1]
+        assert 9.0 < last['end'] <= 11.1
+        addon.send({'id': 'b', 'type': 'asr.transcribe',
+                    'params': {'audio_path': str(JFK), 'language': 'en-US',
+                               'options': {'slice_by_phrases': False}}})
+        hinted = addon.until_terminal('b')
+        assert hinted['type'] == 'result', hinted
+        assert all(s['end'] - s['start'] <= 7.5 for s in hinted['data']['segments'])
+    finally:
+        assert addon.close() == 0
 
 
-def test_refuses_a_language_outside_the_seven(session):
-    result = session.request('t3', {'audio_path': str(SAMPLE), 'language': 'pt-br'})[-1]
-    assert result['type'] == 'error' and result['code'] == 'unsupported_language'
+@pytest.mark.weights
+@needs_models
+def test_cancel_stops_a_transcription(tmp_path):
+    # Two minutes of speech: windows without any are left out.
+    media = tmp_path / 'speech.wav'
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-stream_loop', '10', '-i', str(JFK), str(media)],
+                   check=True)
+    addon = Addon(tmp_path, timeout=3600)
+    try:
+        addon.read()
+        cancelled = []
 
+        def on_progress(frame):
+            if frame.get('message') == 'Transcribing...' and not cancelled:
+                cancelled.append(frame['value'])
+                addon.send({'type': 'cancel', 'target': 'a'})
 
-def test_shutdown_exits_with_status_zero(tmp_path):
-    assert Session(tmp_path).stop() == 0
+        addon.send({'id': 'a', 'type': 'asr.transcribe',
+                    'params': {'audio_path': str(media), 'language': 'en', 'options': {}}})
+        error = addon.until_terminal('a', on_progress)
+        assert cancelled and error['type'] == 'error' and error['code'] == 'cancelled'
+    finally:
+        assert addon.close() == 0

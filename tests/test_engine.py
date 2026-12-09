@@ -1,80 +1,79 @@
-"""Whistle itself, on the bundled engine and weights.
+"""audio.cpp as built by tools/build_native.py: loaded, typed, and running the models.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-These need the engine and the weights, which tools/fetch_assets.py places in
-build/assets (or the folder named by WHISTLE_ADDON_ASSETS). Without them the
-tests are skipped, so a plain checkout still runs the rest of the suite.
-
-The sample's sentence is the reference: Whistle should get the words right.
-The add-on process itself is tested in test_installed.py.
+Needs build/assets/ (run tools/build_native.py first). The tests marked
+`weights` also need the models' weights, already in $SUBTITLD_MODELS_DIR (or
+the folders $WHISTLE_<MODEL>_DIR name).
 """
 
 from __future__ import annotations
 
-import os
-import shutil
-import sys
-import threading
+import wave
 from array import array
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+from whistle_addon import engine, spec
 
-from whistle_addon import __main__ as addon  # noqa: E402
-from whistle_addon.engine import SAMPLE_RATE, Engine  # noqa: E402
-
-SAMPLE = REPO_ROOT / 'tests' / 'data' / 'jfk.flac'
-SENTENCE = 'ask not what your country can do for you'
-ASSETS = Path(os.environ.get('WHISTLE_ADDON_ASSETS') or REPO_ROOT / 'build' / 'assets')
-LIBRARY = ASSETS / addon._library_name()
-WEIGHTS = ASSETS / 'whistle.cact'
-FFMPEG = shutil.which('ffmpeg')
-
-needs_assets = pytest.mark.skipif(not (LIBRARY.is_file() and WEIGHTS.is_file()),
-                                  reason='no engine or weights; run tools/fetch_assets.py')
-needs_ffmpeg = pytest.mark.skipif(FFMPEG is None, reason='needs ffmpeg')
+JFK = Path(__file__).resolve().parent / 'data' / 'jfk.wav'
 
 
-@pytest.fixture(scope='module')
-def engine():
-    return Engine(str(LIBRARY), str(WEIGHTS))
+def _jfk() -> array:
+    with wave.open(str(JFK)) as w:
+        pcm = array('h')
+        pcm.frombytes(w.readframes(w.getnframes()))
+    return array('f', (x / 32768 for x in pcm))
 
 
-@pytest.fixture(scope='module')
-def sample():
-    return addon._decode(FFMPEG, str(SAMPLE), threading.Event())
+def needs(weights):
+    return pytest.mark.skipif(not engine.weights_present(weights), reason=f'no {weights.name} in {engine.model_dir(weights)}')
 
 
-@needs_assets
-@needs_ffmpeg
-def test_transcribes_the_sample_with_word_timings(engine, sample):
-    result = engine.transcribe(sample, language='en')
-    assert SENTENCE in ' '.join(result['text'].lower().split())
-    words = result['words']
-    assert len(words) >= 15
-    assert all(w['end'] >= w['start'] >= 0.0 for w in words)
-    assert [w['start'] for w in words] == sorted(w['start'] for w in words)
-    assert all(0.0 <= w['probability'] <= 1.0 for w in words)
+def test_the_library_has_the_families():
+    assert engine.runtime_version().startswith('audio.cpp 0.9.5 (C ABI 0.')
+    assert {spec.ASR_FAMILY, spec.VAD_FAMILY} <= set(engine.families())
 
 
-@needs_assets
-@needs_ffmpeg
-def test_detects_the_language_when_none_is_given(engine, sample):
-    assert engine.transcribe(sample)['language'] == 'en'
+def test_a_missing_library_is_reported(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, '_lib', None)
+    monkeypatch.setenv(f'{spec.ENV_PREFIX}_AUDIOCPP_DIR', str(tmp_path))
+    with pytest.raises(engine.EngineError, match='missing'):
+        engine.load_library()
 
 
-@needs_assets
-def test_silence_is_an_empty_transcript(engine):
-    assert engine.transcribe(array('f', [0.0]) * (SAMPLE_RATE * 2))['text'] == ''
+def test_a_model_that_is_not_there_fails_cleanly(tmp_path):
+    with pytest.raises(engine.EngineError):
+        engine.load(tmp_path / 'nothing.gguf', spec.ASR_FAMILY, 'asr', threads=1)
 
 
-@needs_assets
-@needs_ffmpeg
-def test_keywords_do_not_break_the_transcript(engine, sample):
-    result = engine.transcribe(sample, language='en', keywords=['Kennedy', 'Americans'])
-    assert SENTENCE in ' '.join(result['text'].lower().split())
+def test_threads():
+    assert engine.default_threads() >= 1
+    cpus = engine.performance_cpus()
+    assert cpus == sorted(cpus)
+
+
+def test_silero_vad_finds_the_speech():
+    vad = engine.load(engine.vad_path(), spec.VAD_FAMILY, 'vad', 2)
+    try:
+        spans = engine.speech(vad, _jfk())
+    finally:
+        engine.close(vad)
+    assert spans and spans[0][0] < 16000 and spans[-1][1] > 10 * 16000
+    assert spans == sorted(spans)
+
+
+@pytest.mark.weights
+@needs(spec.WHISTLE)
+def test_transcribes_english_and_detects_it():
+    asr = engine.load(engine.model_path(spec.WHISTLE), spec.ASR_FAMILY, 'asr', 4)
+    try:
+        text, language = engine.transcribe(asr, _jfk())
+        forced, forced_language = engine.transcribe(asr, _jfk(), 'en')
+    finally:
+        engine.close(asr)
+    assert 'ask not what your country can do for you' in text.lower().replace(',', '').replace('.', '')
+    assert language == 'en' and forced_language == 'en'
+    assert 'country' in forced.lower()

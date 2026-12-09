@@ -5,18 +5,30 @@ name: Release
 #
 # test -> build (one per platform, needs: test) -> release (tags only).
 #
-# A handshake proves little here: the engine library is only loaded at the
-# first transcription, so a bundle missing it starts, says hello, and fails on
-# the user's first click. Every platform's FROZEN binary is therefore unpacked
-# from its release zip the way Subtitld installs it, and transcribes the sample
-# through the protocol with nothing but the engine and weights inside its own
-# bundle, before anything is published.
+# A handshake proves little here: audio.cpp is only loaded at the first
+# request, so a bundle missing a library starts, says hello, and fails on the
+# user's first click. Every platform's FROZEN add-on is therefore unpacked
+# from its release zip the way Subtitld installs it, and transcribes a
+# recording through the protocol (fetching Whistle), and has a transcription
+# cancelled, with nothing but what is inside its own bundle and ffmpeg,
+# before anything is published.
+#
+# Every platform builds audio.cpp's C library, with only the add-on's model
+# families in, at the commit tools/build_native.py pins. Linux builds in the
+# AlmaLinux 8 container (tools/build_linux.sh), so the archive runs on glibc
+# 2.28 and newer; tools/check_glibc.py refuses it if any file needs more, and
+# the archive's self-test runs Silero VAD on AlmaLinux 8 itself.
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Platforms to build, comma-separated (linux-x86_64, macos-arm64, windows-x86_64); empty for all. Tag pushes always build all.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -31,8 +43,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      # The decode and transcription tests shell out to ffmpeg. Without it they
-      # skip themselves, and the skip check below fails the run.
+      # The tests read and write real files with ffmpeg; it is not bundled
+      # (the host passes its own via SUBTITLD_FFMPEG_EXECUTABLE).
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
@@ -41,12 +53,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e '.[dev]'
 
-      # Both files are checked against their pinned sha256 before use.
-      - name: Fetch engine and weights
-        run: python tools/fetch_assets.py --platform linux-x86_64
-
-      - name: Test suite (includes real transcription)
-        run: pytest -q -rs --junitxml=report.xml
+      # The runtime is built, checked and run on each platform's frozen
+      # archive (build job).
+      - name: Test suite
+        run: >-
+          pytest -q -rs --ignore tests/test_installed.py --ignore tests/test_engine.py
+          --junitxml=report.xml
 
       - name: Refuse skipped tests
         run: |
@@ -61,26 +73,43 @@ jobs:
               sys.exit('FATAL: tests were skipped; the release would ship partly untested')
           PY
 
+  # The platforms to build. A manual run can build only some, to try a
+  # platform that cannot be built locally without paying for the others.
+  plan:
+    name: Plan
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || '' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          platforms = [
+              {'os': 'ubuntu-22.04', 'platform_label': 'linux-x86_64', 'exe_suffix': ''},
+              # The catalog cannot tell Mac architectures apart: ship arm64, as
+              # the other add-ons do.
+              {'os': 'macos-15', 'platform_label': 'macos-arm64', 'exe_suffix': ''},
+              {'os': 'windows-2022', 'platform_label': 'windows-x86_64', 'exe_suffix': '.exe'},
+          ]
+          wanted = {t.strip() for t in os.environ['TARGETS'].split(',') if t.strip()}
+          unknown = wanted - {p['platform_label'] for p in platforms}
+          if unknown:
+              raise SystemExit(f'unknown targets: {sorted(unknown)}')
+          chosen = [p for p in platforms if not wanted or p['platform_label'] in wanted]
+          print('matrix=' + json.dumps({'include': chosen}))
+          PY
+
   build:
     name: Build ${{ matrix.platform_label }}
-    needs: test
+    needs: [test, plan]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            platform_label: linux-x86_64
-            exe_suffix: ''
-          # The catalog cannot tell Mac architectures apart: ship arm64, as the
-          # other add-ons do.
-          - os: macos-15
-            platform_label: macos-arm64
-            exe_suffix: ''
-          - os: windows-2022
-            platform_label: windows-x86_64
-            exe_suffix: '.exe'
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -89,8 +118,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      # ffmpeg is for the tests only; it is not bundled. The host passes its
-      # own via SUBTITLD_FFMPEG_EXECUTABLE.
+      # The installed add-on transcribes a real recording, read by ffmpeg,
+      # which is for the tests only: the host passes its own.
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -104,29 +133,49 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
 
+      # Linux: the container builds the runtime, the bundle and the archive,
+      # and checks the archive's glibc floor; the steps after it only check them.
+      - name: Build in the AlmaLinux 8 container
+        if: matrix.platform_label == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/build_linux.sh
+          version=$(python -c "import json; print(json.load(open('manifest.json'))['version'])")
+          echo "ARCHIVE_NAME=whistle-${version}-linux-x86_64.zip" >> "$GITHUB_ENV"
+          pip install -q pytest
+
       - name: Install build deps
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
           pip install -e '.[build,dev]'
-          python -c "from importlib.metadata import version as v; import platform, shutil; print('python', platform.python_version(), '| pyinstaller', v('pyinstaller'), '| ffmpeg', shutil.which('ffmpeg'))"
+          python -c "from importlib.metadata import version as v; import platform, ssl; print('python', platform.python_version(), '| pyinstaller', v('pyinstaller'), '|', ssl.OPENSSL_VERSION)"
 
-      # Both files are checked against their pinned sha256 before use.
-      - name: Fetch engine and weights
+      # Visual Studio's C++ tools (Windows) and the Xcode command-line tools
+      # (macOS) come with the runners, as do CMake and git.
+      - name: Build the runtime
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
-        run: python tools/fetch_assets.py --platform ${{ matrix.platform_label }}
+        run: |
+          python tools/build_native.py
+          pytest -q -m 'not weights' tests/test_engine.py
 
       - name: Build bundle
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: pyinstaller pyinstaller.spec --noconfirm
 
       # Fails the build when a native file in the bundle has no notice.
       - name: Assemble third-party licences
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: python tools/assemble_licences.py --bundle dist/whistle-addon --out release-staging/THIRD_PARTY_LICENSES
 
       - name: Stage archive
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: |
           set -euo pipefail
@@ -173,9 +222,16 @@ jobs:
               f.write(line + '\n')
           PY
 
-      - name: Show engine linkage (macOS)
-        if: runner.os == 'macOS'
-        run: otool -L release-staging/bin/_internal/assets/libneedle3.dylib || true
+      - name: Show library linkage
+        shell: bash
+        run: |
+          cd release-staging/bin/_internal/audiocpp
+          ls -la
+          case "$RUNNER_OS" in
+            Linux) ldd libaudiocpp.so.0 || true ;;
+            macOS) otool -L libaudiocpp.0.dylib || true; codesign -dv libaudiocpp.0.dylib 2>&1 || true ;;
+          esac
+          "../../whistle-addon${{ matrix.exe_suffix }}" --self-test
 
       # Exactly what Subtitld's installer does: ZipFile.extractall (no
       # symlinks, no permission bits), then chmod +x on the executable only.
@@ -192,14 +248,17 @@ jobs:
           print('installed', exe)
           PY
 
-      - name: Prove the installed binary transcribes
+      - name: Prove the installed add-on transcribes
+        timeout-minutes: 45
         shell: bash
         env:
           # Absolute: Popen resolves a relative executable against the current
           # directory, not the cwd= it is handed.
           WHISTLE_TEST_BINARY: ${{ runner.temp }}/installed/bin/whistle-addon${{ matrix.exe_suffix }}
+          WHISTLE_TEST_MODELS_DIR: ${{ runner.temp }}/models
         run: |
           set -euo pipefail
+          mkdir -p "$WHISTLE_TEST_MODELS_DIR"
           pytest -v -rs tests/test_installed.py --junitxml=frozen-report.xml
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -209,6 +268,16 @@ jobs:
           if skipped:
               sys.exit(f'FATAL: {skipped} installed-binary test(s) skipped')
           PY
+
+      # The runner has glibc 2.35. The tests that need no ffmpeg, on the
+      # oldest glibc the add-on supports; the self-test runs Silero VAD there.
+      - name: Prove the archive on AlmaLinux 8 (glibc 2.28)
+        if: matrix.platform_label == 'linux-x86_64'
+        timeout-minutes: 30
+        shell: bash
+        env:
+          WHISTLE_TEST_MODELS_DIR: ${{ runner.temp }}/models
+        run: tools/test_archive.sh almalinux:8 "$ARCHIVE_NAME"
 
       - name: Assert the archive is complete
         shell: bash
@@ -222,8 +291,6 @@ jobs:
           name = os.environ['ARCHIVE_NAME']
           suffix = os.environ['EXE_SUFFIX']
           label = os.environ['PLATFORM_LABEL']
-          pins = runpy.run_path('tools/fetch_assets.py')
-          library = pins['PLATFORMS'][label]['library']
           zf = zipfile.ZipFile(name)
           names = set(zf.namelist())
           manifest = json.loads(zf.read('manifest.json'))
@@ -233,23 +300,31 @@ jobs:
               problems.append('manifest version mismatch')
           if manifest['executable'] != f'bin/whistle-addon{suffix}':
               problems.append(f"executable is {manifest['executable']!r}")
-          weights = 'bin/_internal/assets/whistle.cact'
-          engine = f'bin/_internal/assets/{library}'
-          required = ['manifest.json', 'LICENSE', 'README.md', manifest['executable'], weights, engine,
+          native = json.load(open('build/assets/native.json', encoding='utf-8'))
+          entry = {'linux-x86_64': 'audiocpp/libaudiocpp.so.0', 'macos-arm64': 'audiocpp/libaudiocpp.0.dylib',
+                   'windows-x86_64': 'audiocpp/audiocpp.dll'}[label]
+          if native['entry'] != entry:
+              problems.append(f"build/assets holds {native['entry']}, not {entry}")
+          programs = [f'bin/_internal/{name}' for name in [*native['files'], 'native.json']]
+          required = ['manifest.json', 'LICENSE', 'README.md', manifest['executable'], *programs,
                       'THIRD_PARTY_LICENSES/README.md',
-                      'THIRD_PARTY_LICENSES/cactus-needle/LICENSE',
-                      'THIRD_PARTY_LICENSES/whistle-weights/LICENSE',
+                      'THIRD_PARTY_LICENSES/audiocpp/LICENSE',
+                      'THIRD_PARTY_LICENSES/audiocpp/third_party/ggml/LICENSE',
+                      'THIRD_PARTY_LICENSES/models/README.md',
                       'THIRD_PARTY_LICENSES/python/LICENSE.txt',
                       'THIRD_PARTY_LICENSES/pyinstaller/COPYING.txt']
           problems += [f'missing {r}' for r in required if r not in names]
-          if weights in names and hashlib.sha256(zf.read(weights)).hexdigest() != pins['WEIGHTS_SHA256']:
-              problems.append('whistle.cact does not match its pinned sha256')
-          # PyInstaller re-signs Mach-O files, so only Linux and Windows keep
-          # the engine byte for byte.
-          if engine in names and not label.startswith('macos'):
-              with open(f'build/assets/{library}', 'rb') as f:
-                  if zf.read(engine) != f.read():
-                      problems.append(f'{library} differs from the verified engine')
+          # Copied in after PyInstaller's COLLECT, so they must be the built
+          # files byte for byte.
+          for program in programs:
+              if program in names:
+                  with open('build/assets/' + program.removeprefix('bin/_internal/'), 'rb') as f:
+                      if zf.read(program) != f.read():
+                          problems.append(f'{program} differs from the built library')
+          # No downloaded model files in the archive: they are the user's download.
+          heavy = [n for n in names if n.endswith('.gguf')]
+          if heavy:
+              problems.append(f'model files in the archive: {heavy}')
           if problems:
               sys.exit('FATAL: ' + '; '.join(problems))
           print(f'{name}: {len(names)} entries, all required files present')

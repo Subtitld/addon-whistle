@@ -1,139 +1,111 @@
 # Whistle (offline) add-on for Subtitld
 
-Offline **speech-to-text** for [Subtitld](https://github.com/Subtitld/subtitld),
-powered by **Whistle**, the speech model from
-[Cactus Compute](https://cactuscompute.com/whistle), running on its native
-engine.
+Offline **speech-to-text** for [Subtitld](https://subtitld.org), on the CPU,
+with no PyTorch: [Whistle](https://huggingface.co/Cactus-Compute/whistle), the
+speech model from Cactus Compute (Apache-2.0), writes what is said in English,
+German, French, Spanish, Italian, Dutch or Polish.
 
-- Serves the `asr.transcribe` task over Subtitld's add-on protocol.
-- **Offline and self-contained.** The 16.9 MB model and its engine are inside
-  the add-on. Transcription downloads nothing and sends nothing anywhere: no
-  telemetry, no account.
-- **CPU only.** No GPU, no torch, and no Python packages beyond the standard
-  library.
-- Word timings from the model become subtitle rows: one row per sentence where
-  the speech allows it, otherwise split by length, as the whisper.cpp add-on does.
-- Seven languages. For any other language, use the Whisper (offline) add-on.
+It serves `asr.transcribe`. Other languages are refused with
+`unsupported_language`. When the project names no language, Whistle detects it.
+Linux, macOS (Apple Silicon), Windows and Haiku.
 
-## Languages
+## What it needs
 
-| Code | Language | Code | Language |
-|------|----------|------|----------|
-| `en` | English  | `it` | Italian  |
-| `de` | German   | `nl` | Dutch    |
-| `fr` | French   | `pl` | Polish   |
-| `es` | Spanish  |      |          |
+- **Disk:** the model downloads from Hugging Face the first time it is
+  needed, at a pinned revision, checked by sha256, into Subtitld's model
+  cache: 221 MB. An interrupted download resumes. `HF_ENDPOINT` points it at a
+  mirror; `WHISTLE_WHISTLE_DIR` at a folder that already holds the file.
+- **Memory:** about 470 MB at its peak on a 12-minute film; the decoded sound
+  adds about 4 MB a minute.
+- **Time:** on an Intel Core i7-13700T (8 performance cores), the 12-minute
+  film *Tears of Steel*, music and effects included: 17 to 43 seconds.
+  Against the film's own English subtitles, 67% of their words came out, and
+  71% of the words written were theirs.
 
-The language is detected unless the project names one of these. A project in
-any other language is refused with a message that says so, rather than guessed.
+After the download nothing leaves the machine.
 
-## Options
+## Settings
 
-Set these in **Settings ▸ Add-ons ▸ Whistle (offline) ▸ Configure**.
+| Setting | Default | |
+|---|---|---|
+| One cue per sentence | on | off: a long sentence is cut at about two lines or 7 seconds |
+| CPU threads | 0 | the performance cores on a CPU that has efficiency cores too, else one per core |
 
-| Option | Default | Env var | Notes |
-|--------|---------|---------|-------|
-| Keywords | empty | `WHISTLE_KEYWORDS` | Names and jargon, separated by commas. Whistle favours them when it is unsure of a word. |
+Each comes from the request's `options`, else from `WHISTLE_<KEY>` as Subtitld
+sets it from Configure.
 
-## What is bundled, and where it comes from
+## How it works
 
-| File | Size | Licence | Source |
-|------|------|---------|--------|
-| `whistle.cact` (weights) | 16.9 MB | Apache-2.0 | [Cactus-Compute/whistle](https://huggingface.co/Cactus-Compute/whistle) at a pinned revision |
-| `libneedle3` (engine) | about 1.6 MB | Apache-2.0 | [Cactus-Compute/needle3](https://huggingface.co/Cactus-Compute/needle3), inside the cactus-needle 3.3.1 wheel |
+ffmpeg (Subtitld's own) reads the first audio track at 16 kHz mono.
+[Silero VAD](https://github.com/snakers4/silero-vad) (MIT, in the archive)
+finds the stretches of speech, and the recording is cut into windows of 3 to
+12 seconds that end in a pause. A window where Silero heard no speech is left
+out: Whistle writes words, often "Thank you.", into music and noise. Whistle
+writes the text of each window; it gives no times for the words, so the add-on
+lays them over the window's stretches of speech, each word taking a share in
+proportion to its length. Subtitles close at the end of a sentence, at a
+pause of 1.5 seconds, or (with one cue per sentence off) at two lines or 7
+seconds. Each is sent to Subtitld as soon as it is finished. A cancel stops
+between two windows.
 
-Both are checked against a pinned sha256 when the add-on is built
-(`tools/fetch_assets.py`). The sources, hashes and licence texts are in
-[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES/).
+The model runs in [audio.cpp](https://github.com/0xShug0/audio.cpp)
+(Apache-2.0), a C++ runtime on ggml, which the add-on calls through its C API
+with ctypes. `tools/build_native.py` builds audio.cpp 0.9.5 from source at a
+pinned commit with only Whistle and Silero VAD compiled in; on Haiku it first
+applies `tools/patches/haiku/`. ggml picks the build for the processor it runs
+on, from SSE4.2 to AVX-512. Whistle runs as the audio.cpp project converted it
+to GGUF (32-bit), from Cactus Compute's published checkpoint. The add-on
+itself needs nothing but Python's standard library.
 
-The add-on calls the engine itself. It does not install or import the
-`cactus-needle` Python package, which would bring a telemetry client and a
-downloader that can fetch native code at runtime.
+### Before 26.12
 
-Each release archive also carries CPython and the few native libraries its
-standard modules need (such as libffi and zlib), frozen by PyInstaller. On
-Windows that includes the Microsoft C runtime Python ships with. Its
-`THIRD_PARTY_LICENSES/` folder is assembled at build time by
-`tools/assemble_licences.py`, with a README that names the notice for every
-native file in the archive. The build fails if any native file has none.
-
-## Limits
-
-- **Batch only.** One result per request. The live `asr.stream` task is not
-  offered.
-- **Cancel is best effort.** The engine call cannot be interrupted, so a cancel
-  takes effect before decoding starts, or as soon as the engine returns.
-- **Punctuation varies.** Whistle does not always put commas and full stops in
-  its output. Where it does not, rows split on the length caps (84 characters
-  or 7 seconds) rather than at sentence ends.
-- **Memory grows with the file.** The whole track is held as float samples:
-  about 230 MB for an hour of audio. The engine's own working memory on long
-  files has not been measured.
-- **Platforms.** Releases ship Linux x86_64, macOS arm64 and Windows x86_64.
-  The macOS archive is arm64 only, as the other add-ons' are. The Windows
-  engine needs only the Universal C Runtime, which Windows 10 and later include.
-
-## Measured here
-
-Linux x86_64, CPU, the frozen build:
-
-| Input | Time to transcribe | Peak memory |
-|-------|--------------------|-------------|
-| 11 s clip | 0.68 s | 57 MB |
-| 66 s clip (windowed by the engine) | 5.0 to 5.8 s | 80 MB |
-
-Word timings stayed monotonic across the 66 s run, with no gap longer than
-1.1 s between words.
-
-Release 0.0.1, as built by the release workflow:
-
-| Platform | Download | Installed |
-|----------|----------|-----------|
-| Linux x86_64 | 29.3 MiB | 49.6 MiB |
-| macOS arm64 | 27.4 MiB | 31.7 MiB |
-| Windows x86_64 | 21.5 MiB | 29.9 MiB |
+Up to 26.10.1 the add-on bundled Cactus Compute's 16.9 MB `whistle.cact` and
+ran it in their libneedle3 engine. Cactus publishes that engine only as
+prebuilt binaries for three systems, so it could not come to Haiku. On
+audio.cpp, Whistle no longer times each word or favours keywords: the
+Keywords setting is gone, and word times are estimated. On *Tears of Steel*
+the old engine took 382 s; 72% of the reference words came out, 62% of the
+words written were right, and 53% of its cues sat on a reference cue with the
+same words (60% now).
 
 ## Building
 
-```bash
-pip install -e .[build,dev]
-python tools/fetch_assets.py                 # engine and weights, verified
-pyinstaller pyinstaller.spec --noconfirm     # dist/whistle-addon/
-python tools/assemble_licences.py --bundle dist/whistle-addon --out release-staging/THIRD_PARTY_LICENSES
-```
-
-`tools/fetch_assets.py` takes `--platform` (`linux-x86_64`, `macos-arm64`,
-`macos-x86_64`, `windows-x86_64`) when the build is not for this machine. The
-archive is made the way the other add-ons are, with `tools/make_archive.py`.
-
-## Releasing
-
-Push a tag `v<version>` that matches `manifest.json`. The release workflow
-runs the tests, then builds each platform and installs its zip the way Subtitld
-does. The installed binary has to transcribe the sample before anything is
-published. It then publishes the zips with their `.sha256` files and asks the
-add-ons catalog to rebuild. Without the `SUBTITLD_BOT_TOKEN` secret, the
-catalog picks the release up on its six-hourly rebuild instead.
-
-The release notes are the tag's message (`git tag -a`), or, for a plain tag,
-the body of the tagged commit's message. Write them for people who use the
-add-on: they show in the add-on's page on subtitld.org. A release with neither
-fails before it publishes.
-
-## Tests
+Linux, in the AlmaLinux 8 container, so the archive runs on glibc 2.28 and
+newer (needs Docker):
 
 ```bash
-pytest
+tools/build_linux.sh                      # audio.cpp, tests, the bundle, the archive
+tools/test_archive.sh almalinux:8         # the archive, installed as Subtitld does, on AlmaLinux 8
 ```
 
-The engine tests need the assets from `tools/fetch_assets.py`, and skip without
-them. The protocol tests need ffmpeg for the decode path, and skip without it.
-`tests/test_installed.py` runs the add-on as a process over its protocol: from
-source by default, or the executable named by `WHISTLE_TEST_BINARY`, which is
-how the release workflow tests each installed archive.
-`tests/data/jfk.flac` is a copy of the JFK clip the Whisper (offline) add-on's
-tests use.
+Haiku, on Haiku, with HaikuPorts' Python 3.14 (no PyInstaller there: a shell
+launcher runs the package):
+
+```bash
+python3.14 tools/build_native.py
+python3.14 tools/build_haiku.py --out dist
+```
+
+From source:
+
+```bash
+python tools/build_native.py              # Linux: tools/build_native_linux.sh
+pip install -e '.[build,dev]'
+pytest                                    # the tests marked `weights` run once the model is in the cache
+pyinstaller pyinstaller.spec --noconfirm
+dist/whistle-addon/whistle-addon --self-test
+```
+
+The tests need ffmpeg on `PATH`. The release workflow builds, proves and
+publishes Linux, macOS and Windows on a tag `v<version>` matching
+`manifest.json`; a manual run can build only some platforms (`targets`). The
+Haiku archive is built on Haiku and attached to the release.
+`tools/assemble_licences.py` fails the build when a native file in the bundle
+has no notice.
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE).
+The add-on is Apache-2.0, and so are Whistle's weights (Cactus Compute; see
+`THIRD_PARTY_LICENSES/models/`); Silero VAD is MIT. audio.cpp is Apache-2.0,
+with ggml, cJSON, libyaml and llama.cpp's tokenizer (MIT) compiled in.
+`THIRD_PARTY_LICENSES/` in each archive lists every file and its notice.
