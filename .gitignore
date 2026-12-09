@@ -6,9 +6,11 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+.spike/
 release-staging/
 *.zip
 *.zip.sha256
 .DS_Store
 report.xml
 frozen-report.xml
+release-staging-haiku/

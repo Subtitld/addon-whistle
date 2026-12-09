@@ -4,22 +4,29 @@
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-Besides the add-on's own code, the frozen bundle carries the Whistle weights
-and the Needle engine (Apache-2.0), CPython with the native libraries its
-standard modules link against, the PyInstaller bootloader (GPL-2.0-or-later
-with the bootloader exception) and, on Windows, the C runtime Python ships with.
+Besides the add-on's own code, the frozen bundle carries audio.cpp
+(Apache-2.0), built by tools/build_native.py, with ggml (MIT), cJSON (MIT),
+libyaml (MIT), utf8proc (MIT) and llama.cpp's tokenizer (MIT) compiled in,
+and on Linux parts of the GCC runtime; CPython with
+the native libraries its standard modules link against (OpenSSL among them,
+for the download), the PyInstaller bootloader (GPL-2.0-or-later with the
+bootloader exception) and, on Windows, the C runtime. models/README.md
+describes the models: which is in the archive (Silero VAD), which are
+downloaded, and their licences.
 
-The notices committed in THIRD_PARTY_LICENSES/ are copied as they are. Two
-texts depend on the build machine and are harvested from it: CPython's licence,
-from the interpreter running this script (the one that froze the bundle), and
-PyInstaller's, from its installed distribution.
+The notices committed in THIRD_PARTY_LICENSES/ are copied as they are;
+audio.cpp's own (its licence, any patch of ours, and the licences of what the
+library compiles in) from build/licences/audiocpp/, where tools/build_native.py puts
+them. CPython's licence comes from the interpreter running this script (the
+one that froze the bundle), and PyInstaller's from its installed distribution.
 
 Then every native file in the bundle (ELF, Mach-O or PE, whatever its name)
 must match a rule below, and the notice that rule names must be in the output.
 Anything else fails the build: a library new to the bundle has to come with its
 licence before it ships. The result is indexed in THIRD_PARTY_LICENSES/README.md.
 
-    python tools/assemble_licences.py --bundle dist/whistle-addon --out release-staging/THIRD_PARTY_LICENSES
+    python tools/assemble_licences.py --bundle dist/whistle-addon \
+        --out release-staging/THIRD_PARTY_LICENSES
 """
 
 from __future__ import annotations
@@ -34,24 +41,34 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+from whistle_addon import spec  # noqa: E402  (the models' licence files)
+AUDIOCPP_LICENCES = REPO_ROOT / 'build' / 'licences' / 'audiocpp'
 
 # (pattern on the lower-cased file name, notice inside THIRD_PARTY_LICENSES/, component)
 RULES = [
     (r'^whistle-addon(\.exe)?$', 'pyinstaller/COPYING.txt', 'PyInstaller bootloader'),
-    (r'^libneedle3\.(so|dylib|dll)$', 'cactus-needle/LICENSE', 'Needle engine (Cactus Compute)'),
+    (r'^(lib)?audiocpp[\d.]*\.(so|dylib|dll)', 'audiocpp/LICENSE', 'audio.cpp'),  # with ggml linked in on macOS
+    (r'^(lib)?ggml(-base|-cpu-[\w]+)?[\d.]*\.(so|dylib|dll)', 'audiocpp/third_party/ggml/LICENSE', 'ggml'),
     (r'^(libpython3[\d.]*\.(so|dylib)[\d.]*|python3\d*\.dll|python)$', 'python/LICENSE.txt', 'CPython'),
     (r'(\.cpython-[^/]+\.(so|dylib)|\.pyd)$', 'python/LICENSE.txt', 'CPython extension module'),
     (r'^libffi[-.\d]*\.(so|dylib|dll)', 'python-runtime-libs/libffi-LICENSE', 'libffi'),
     (r'^libexpat[-.\d]*\.(so|dylib|dll)', 'python-runtime-libs/expat-COPYING', 'Expat'),
     (r'^(libz\.(so|dylib)|zlib\d*\.dll)', 'python-runtime-libs/zlib-LICENSE', 'zlib'),
+    # OpenSSL 1.1.1 (the Linux build's, from AlmaLinux 8) is under the OpenSSL
+    # and SSLeay licences; OpenSSL 3 under Apache-2.0.
+    (r'^lib(ssl|crypto)\.so\.1\.1', 'python-runtime-libs/openssl-1.1-LICENSE.txt', 'OpenSSL 1.1.1'),
+    (r'^lib(ssl|crypto)[-.\d]', 'python-runtime-libs/openssl-LICENSE.txt', 'OpenSSL'),
     # Excluded from the bundle by pyinstaller.spec. Listed so that, should one
     # come back, the build names the notice to commit instead of a bare file.
-    (r'^lib(ssl|crypto)[-.\d]', 'python-runtime-libs/openssl-LICENSE.txt', 'OpenSSL'),
     (r'^libbz2', 'python-runtime-libs/bzip2-LICENSE', 'bzip2'),
     (r'^liblzma', 'python-runtime-libs/xz-COPYING', 'XZ Utils'),
     (r'^libzstd', 'python-runtime-libs/zstd-LICENSE', 'zstd'),
     (r'^libmpdec', 'python-runtime-libs/mpdecimal-LICENSE', 'mpdecimal'),
-    (r'^(vcruntime140(_1)?|msvcp140\w*)\.dll$', 'msvc-runtime/NOTICE.txt', 'Microsoft C runtime'),
+    (r'^libuuid', 'python-runtime-libs/libuuid-COPYING', 'libuuid'),
+    (r'^(libsqlite3|sqlite3\.dll)', 'python-runtime-libs/sqlite-NOTICE.txt', 'SQLite'),
+    (r'^(vcruntime140(_1|_threads)?|msvcp140(_\w+)?|vcomp140|concrt140)\.dll$', 'msvc-runtime/NOTICE.txt',
+     'Microsoft C runtime'),
     (r'^(ucrtbase|api-ms-win-[\w-]+)\.dll$', 'msvc-runtime/NOTICE.txt', 'Universal C runtime'),
 ]
 _COMPILED = [(re.compile(pattern), notice, component) for pattern, notice, component in RULES]
@@ -100,6 +117,9 @@ def assemble(bundle: Path, out: Path) -> list[tuple[str, str, str]]:
     if out.exists():
         shutil.rmtree(out)
     shutil.copytree(REPO_ROOT / 'THIRD_PARTY_LICENSES', out)
+    if not (AUDIOCPP_LICENCES / 'LICENSE').is_file():
+        raise SystemExit(f'FATAL: no {AUDIOCPP_LICENCES / "LICENSE"}; run tools/build_native.py')
+    shutil.copytree(AUDIOCPP_LICENCES, out / 'audiocpp')
 
     python_licence = cpython_licence()
     (out / 'python').mkdir()
@@ -119,9 +139,6 @@ def assemble(bundle: Path, out: Path) -> list[tuple[str, str, str]]:
     problems: list[str] = []
     for path in sorted(p for p in bundle.rglob('*') if p.is_file() and not p.is_symlink()):
         relative = 'bin/' + path.relative_to(bundle).as_posix()
-        if path.name == 'whistle.cact':
-            rows.append((relative, 'Whistle weights (Cactus Compute)', 'whistle-weights/LICENSE'))
-            continue
         if not is_native(path):
             continue
         match = rule_for(path.name)
@@ -133,15 +150,28 @@ def assemble(bundle: Path, out: Path) -> list[tuple[str, str, str]]:
             problems.append(f'{relative}: {component} needs THIRD_PARTY_LICENSES/{notice}, which is not committed')
             continue
         rows.append((relative, component, notice))
-    if not any(row[1].startswith('Whistle weights') for row in rows):
-        problems.append('the bundle has no whistle.cact')
-    if not any(row[1].startswith('Needle engine') for row in rows):
-        problems.append('the bundle has no Needle engine library')
+    # On macOS ggml is linked into libaudiocpp; elsewhere it is beside it.
+    if not any(row[1] == 'audio.cpp' for row in rows):
+        problems.append('the bundle has no audio.cpp')
+    required = ['audiocpp/third_party/ggml/LICENSE', 'audiocpp/third_party/cJSON/LICENSE',
+                'audiocpp/third_party/libyaml/License', 'audiocpp/third_party/llama-tokenizer/LICENSE',
+                'models/README.md', 'models/Silero-VAD-MIT.txt',
+                f'models/{spec.WHISTLE.licence}']
+    if sys.platform.startswith('linux'):
+        # Parts of libstdc++ and libgcc are linked into audio.cpp's libraries.
+        required += ['gcc-runtime/COPYING.RUNTIME', 'gcc-runtime/COPYING3']
+    for notice in required:
+        if not (out / notice).is_file():
+            problems.append(f'THIRD_PARTY_LICENSES/{notice} is not there')
     if problems:
         raise SystemExit('FATAL: licences are incomplete:\n  ' + '\n  '.join(problems))
 
+    patches = sorted(p.name for p in (out / 'audiocpp').glob('*.patch'))
     lines = ['# Third-party licences', '',
              'Everything frozen into this add-on, and the notice in this folder that covers it.', '',
+             'audio.cpp is built from its source at the commit `bin/_internal/native.json` names'
+             + (', with these changes of ours: ' + ', '.join(f'[audiocpp/{n}](audiocpp/{n})' for n in patches) + '.'
+                if patches else '.'), '',
              '| File | Component | Notice |', '|------|-----------|--------|']
     lines += [f'| `{relative}` | {component} | [{notice}]({notice}) |' for relative, component, notice in rows]
     (out / 'README.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')

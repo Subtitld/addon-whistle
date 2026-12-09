@@ -1,23 +1,28 @@
 {
   "manifest_version": 1,
   "id": "whistle",
-  "version": "26.10.1",
+  "version": "26.12.1",
   "display_name": "Whistle (offline)",
-  "summary": "Offline speech-to-text with Cactus Compute's Whistle model: 16.9 MB, bundled, CPU only, word timestamps. Transcribes English, German, French, Spanish, Italian, Dutch and Polish.",
+  "summary": "Offline speech-to-text with Cactus Compute's Whistle, on the CPU, in English, German, French, Spanish, Italian, Dutch and Polish. The model (221 MB) downloads once, the first time it is needed.",
   "author": "Subtitld",
   "homepage": "https://github.com/Subtitld/addon-whistle",
-  "license": "Apache-2.0",
+  "license": "Apache-2.0 (add-on, audio.cpp, Whistle weights); MIT (Silero VAD, ggml, cJSON, libyaml)",
   "executable": "bin/whistle-addon",
   "protocol": 1,
   "startup_timeout_sec": 30,
   "platforms": [
     "linux",
     "macos",
-    "windows"
+    "windows",
+    "haiku"
+  ],
+  "haiku_packages": [
+    "python3.14"
   ],
   "tasks": [
     "asr.transcribe"
   ],
+  "compute": "cpu",
   "languages": [
     "en",
     "de",
@@ -31,23 +36,43 @@
     {
       "id": "whistle",
       "display_name": "Whistle",
-      "file": "whistle.cact",
-      "size_mb": 17,
+      "repo": "audio-cpp/audio.cpp-gguf",
+      "revision": "260c7cdefe0c7508190235869deae079782dd5e4",
+      "size_mb": 221,
       "license": "Apache-2.0",
+      "bundled": false,
+      "default": true
+    },
+    {
+      "id": "silero-vad",
+      "display_name": "Silero VAD (finds pauses)",
+      "repo": "snakers4/silero-vad",
+      "size_mb": 1,
+      "license": "MIT",
       "bundled": true,
       "default": true
     }
   ],
-  "disk_required_mb": 60,
-  "ram_required_mb": 512,
+  "disk_required_mb": 300,
+  "ram_required_mb": 1536,
   "config_schema": {
     "fields": [
       {
-        "key": "keywords",
-        "type": "string",
-        "label": "Keywords",
-        "default": "",
-        "help": "Names and jargon the audio uses, separated by commas. Whistle favours them when it is unsure of a word, so a name it would spell differently comes out right."
+        "key": "slice_by_phrases",
+        "type": "bool",
+        "label": "One cue per sentence",
+        "default": true,
+        "help": "On: one subtitle per sentence, however long. Off: a long sentence is split into subtitles of about two lines or 7 seconds at most."
+      },
+      {
+        "key": "threads",
+        "type": "int",
+        "label": "CPU threads",
+        "default": 0,
+        "min": 0,
+        "max": 256,
+        "step": 1,
+        "help": "0 picks the performance cores on a CPU that also has efficiency cores, else one thread per core. Fewer leaves the computer more responsive while it transcribes."
       }
     ]
   }

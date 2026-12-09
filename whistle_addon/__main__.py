@@ -1,4 +1,4 @@
-"""Whistle add-on for Subtitld — JSON-line protocol entry point.
+"""Speech-to-text add-on for Subtitld — JSON-line protocol entry point.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
@@ -12,34 +12,47 @@ KIND, either express or implied.
 
 What this add-on is
 -------------------
-Offline speech-to-text with Whistle, Cactus Compute's speech model, run by
-its native engine. Serves `asr.transcribe`. The model and the engine are in
-the archive. Transcription downloads nothing and sends nothing anywhere.
+- `asr.transcribe`: subtitles from a recording in English, German, French,
+  Spanish, Italian, Dutch or Polish, with Cactus Compute's Whistle
+  (Apache-2.0). Whistle on audio.cpp writes text without times; the times of
+  the words are estimated from Silero VAD's stretches of speech
+  (timing.place).
+
+All of it runs on the CPU, through audio.cpp (engine.py). Nothing leaves the
+machine; the models are downloaded once, the first time they are needed.
 
 Wire format
 -----------
 One JSON object per line on stdin/stdout. Stderr is free-form logging, which
-the host prefixes with `[addon:whistle]` and surfaces.
+the host prefixes with `[addon:<id>]` and surfaces.
+
+    host -> us  {"id","type":"asr.transcribe","params":{audio_path,language,options}}
+    us -> host  progress {value, message}; partial {segment}, one per finished cue;
+                result {segments, duration_sec, language, model}
+
+A segment is {start, end, text, words: [{text, start, end}]}, in seconds.
 
 Options
 -------
-`keywords`, or $WHISTLE_KEYWORDS: names and jargon, separated by commas or new
-lines. Whistle favours them when it is unsure of a word.
+slice_by_phrases, threads: from the request's `options` or, as the
+host sets them from Configure, WHISTLE_<KEY>.
 
 Limits
 ------
-Batch only: one result per request. The audio is transcribed in windows of
-about a minute (whistle_addon/windows.py), with progress after each. A cancel
-takes effect between windows.
+One request at a time; a second waits for the first. A cancel stops a
+request between two windows of the sound, or stops a download, which resumes
+on the next request.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,28 +63,31 @@ from array import array
 from pathlib import Path
 
 from whistle_addon import ADDON_ID, PROTOCOL_VERSION, __version__
-from whistle_addon.engine import LANGUAGES, SAMPLE_RATE, Engine, EngineError
-from whistle_addon.phrases import words_to_segments
-from whistle_addon.windows import windows
+from whistle_addon import engine, spec, timing, tls
+from whistle_addon.phrases import PAUSE_SEC, words_to_segments
 
 ADDON_VERSION = __version__
-MODEL_ID = 'whistle'
-WEIGHTS_FILE = 'whistle.cact'
-# Below this there is nothing to transcribe, and the engine would refuse it.
-_MIN_SAMPLES = SAMPLE_RATE // 10
-_READ_CHUNK_BYTES = 1 << 20
+TASK_TRANSCRIBE = 'asr.transcribe'
+ENV_PREFIX = spec.ENV_PREFIX + '_'
+SAMPLE_RATE = spec.RATE
 
 ERR_MODEL_MISSING = 'model_missing'
-ERR_UNSUPPORTED_LANGUAGE = 'unsupported_language'
 ERR_BAD_PARAMS = 'bad_params'
+ERR_UNSUPPORTED_LANGUAGE = 'unsupported_language'
 ERR_INTERNAL = 'internal'
 ERR_CANCELLED = 'cancelled'
 ERR_OOM = 'oom'
 ERR_DISK_FULL = 'disk_full'
+ERR_NETWORK = 'network_unavailable'
+_DISK_FULL_ERRNOS = {errno.ENOSPC, getattr(errno, 'EDQUOT', 122)}
 
-_LANGUAGE_SET = frozenset(LANGUAGES)
+# Shorter than this is no speech to transcribe.
+_MIN_SAMPLES = SAMPLE_RATE // 10
+_READ_CHUNK_BYTES = 1 << 20
 
-log = logging.getLogger('whistle_addon')
+log = logging.getLogger(f'{ADDON_ID}_addon')
+
+_Cancelled = engine.Cancelled
 
 
 # ---------------------------------------------------------------------------
@@ -85,9 +101,9 @@ _proto_lock = threading.Lock()
 def _claim_protocol_stdio() -> None:
     """Give the protocol exclusive use of the real stdin/stdout.
 
-    fd-level, not just `sys.stdout = sys.stderr`: the engine is native code and
-    may write to fd 1 directly. Falls back to the Python-level swap if the fd
-    dance fails.
+    fd-level, not just `sys.stdout = sys.stderr`: native code (audio.cpp,
+    ggml) may write to fd 1 directly. Falls back to the
+    Python-level swap if the fd dance fails.
     """
     global _PROTO_IN, _PROTO_OUT
     try:
@@ -125,6 +141,10 @@ def _emit_progress(req_id: str, value: float, message: str = '') -> None:
            'value': max(0.0, min(1.0, float(value))), 'message': message})
 
 
+def _emit_partial(req_id: str, segment: dict) -> None:
+    _emit({'id': req_id, 'type': 'partial', 'data': {'segment': segment}})
+
+
 def _emit_result(req_id: str, data: dict) -> None:
     _emit({'id': req_id, 'type': 'result', 'data': data})
 
@@ -144,12 +164,8 @@ class _AddonError(Exception):
         self.retryable = retryable
 
 
-class _Cancelled(Exception):
-    """The host cancelled this request."""
-
-
 # ---------------------------------------------------------------------------
-# Options and environment
+# Options
 # ---------------------------------------------------------------------------
 def _env(*names: str) -> str:
     """First non-empty value among `names`, stripped. '' when none are set."""
@@ -160,63 +176,51 @@ def _env(*names: str) -> str:
     return ''
 
 
-def _resolve_language(raw) -> str | None:
-    """A Whistle language code, or None to detect it.
-
-    The host sends BCP-47-ish tags (`pt-br`, `en_US`). Whistle takes the bare
-    primary subtag. A language outside its seven is an error, not a guess.
-    """
-    tag = str(raw or '').strip().lower().replace('_', '-')
-    if not tag or tag in ('auto', 'und', 'mul'):
-        return None
-    primary = tag.split('-', 1)[0]
-    if primary in _LANGUAGE_SET:
-        return primary
-    raise _AddonError(ERR_UNSUPPORTED_LANGUAGE,
-                      f'Whistle does not transcribe {raw!r}. It transcribes '
-                      f'{", ".join(LANGUAGES)}; pick another engine for other languages.')
+def _raw(options: dict, key: str) -> str:
+    """The request's value for `key`, else the environment's, as a stripped string."""
+    value = options.get(key) if isinstance(options, dict) else None
+    if value is None or value == '':
+        return _env(ENV_PREFIX + key.upper())
+    return str(value).strip()
 
 
-def _resolve_keywords(options: dict) -> list[str]:
-    """Keywords from the request, else the environment. Blank and repeated entries drop out."""
-    raw = options.get('keywords') if isinstance(options, dict) else None
-    if raw is None or raw == '' or raw == []:
-        raw = _env('WHISTLE_KEYWORDS')
-    items = raw if isinstance(raw, list) else str(raw or '').replace('\n', ',').split(',')
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for item in items:
-        word = str(item).strip()
-        if word and word.lower() not in seen:
-            seen.add(word.lower())
-            keywords.append(word)
-    return keywords
+def _opt_bool(options: dict, key: str, default: bool) -> bool:
+    """Request option, env, then default. An explicit False stays False."""
+    if isinstance(options, dict) and isinstance(options.get(key), bool):
+        return options[key]
+    raw = _raw(options, key).lower()
+    if not raw:
+        return default
+    return raw not in ('0', 'false', 'no', 'off')
 
 
-# ---------------------------------------------------------------------------
-# Bundled assets
-# ---------------------------------------------------------------------------
-def _asset_dir() -> Path:
-    """Where the engine and the weights are. Source runs use `assets/` at the repo root."""
-    override = _env('WHISTLE_ADDON_ASSETS')
-    if override:
-        return Path(os.path.expanduser(override))
-    bundled = getattr(sys, '_MEIPASS', None)  # PyInstaller onedir: the `_internal` folder
-    if bundled:
-        return Path(bundled) / 'assets'
-    return Path(__file__).resolve().parent.parent / 'assets'
+def _threads(options: dict) -> int:
+    raw = _raw(options, 'threads') or '0'
+    try:
+        return max(0, min(256, int(float(raw))))
+    except (TypeError, ValueError):
+        log.warning('threads=%r is not a number; picking the cores', raw)
+        return 0
 
 
-def _library_name() -> str:
-    if sys.platform == 'darwin':
-        return 'libneedle3.dylib'
-    if sys.platform == 'win32':
-        return 'libneedle3.dll'
-    return 'libneedle3.so'
+def _options(sent) -> dict:
+    sent = sent if isinstance(sent, dict) else {}
+    return {
+        'slice_by_phrases': _opt_bool(sent, 'slice_by_phrases', True),
+        'threads': _threads(sent),
+    }
+
+
+def _language_code(tag) -> str:
+    """'pt-BR' -> 'pt'; '', 'auto' and 'und' -> ''."""
+    primary = str(tag or '').strip().replace('_', '-').split('-')[0].lower()
+    if primary in ('', 'auto', 'und', 'mul'):
+        return ''
+    return {'zh': 'zh', 'cmn': 'zh', 'tl': 'fil', 'iw': 'he', 'in': 'id'}.get(primary, primary)
 
 
 # ---------------------------------------------------------------------------
-# ffmpeg
+# ffmpeg (from the Whistle add-on)
 # ---------------------------------------------------------------------------
 def _find_ffmpeg() -> str | None:
     for candidate in (_env('SUBTITLD_FFMPEG_EXECUTABLE'), _env('FFMPEG_EXECUTABLE')):
@@ -254,21 +258,67 @@ def _child_env() -> dict | None:
     return env
 
 
+# Haiku's fork() fails with "Out of memory" once the models have run (it
+# reserves room to copy what they wrote), and its posix_spawn forks too as
+# soon as it has file actions to carry out. So on Haiku a shell is spawned
+# with none, sets up ffmpeg's files itself and becomes ffmpeg, which writes
+# its samples to a temporary file instead of a pipe.
+HAIKU = sys.platform.startswith('haiku')
+_HAIKU_SCRIPT = 'err=$1; shift; exec "$@" </dev/null >/dev/null 2>"$err"'
+
+
+def _run_ffmpeg_haiku(cmd: list[str], err: str, cancel: threading.Event) -> int:
+    """Run ffmpeg to the end (Haiku), its messages in `err`; its exit code."""
+    pid = os.posix_spawn('/bin/sh', ['sh', '-c', _HAIKU_SCRIPT, 'sh', err, *cmd], os.environ)
+    try:
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status)
+            if cancel.is_set():
+                raise _Cancelled()
+            time.sleep(0.1)
+    except BaseException:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        raise
+
+
+def _decode_failed(returncode: int, errors: bytes) -> _AddonError:
+    tail = ' / '.join(errors.decode('utf-8', 'replace').strip().splitlines()[-5:])
+    if 'No space left' in tail:
+        return _AddonError(ERR_DISK_FULL, f'Out of disk space while decoding the audio: {tail}')
+    return _AddonError(ERR_INTERNAL,
+                       f'Could not decode the audio with ffmpeg '
+                       f'(exit {returncode}): {tail or "no output"}')
+
+
 def _decode(ffmpeg: str, src: str, cancel: threading.Event) -> array:
     """Decode anything ffmpeg reads into 16 kHz mono float samples in [-1, 1].
 
-    ffmpeg writes float32 straight into a pipe, so no temporary audio file is
-    made and no PCM copy is kept: the samples are read in chunks into one
-    array('f'). stderr goes to a temporary file, so a chatty ffmpeg cannot
-    fill a pipe and stall. `-nostdin` plus stdin=DEVNULL: ffmpeg polls stdin
-    for keystrokes.
+    ffmpeg writes float32 straight into a pipe, read in chunks into one
+    array('f'): no temporary audio file (but on Haiku, above), no PCM copy.
+    stderr goes to a temporary file, so a chatty ffmpeg cannot fill a pipe
+    and stall.
     """
     cmd = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
            '-i', src, '-vn', '-sn', '-dn',
-           '-ac', '1', '-ar', str(SAMPLE_RATE), '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1']
+           '-ac', '1', '-ar', str(SAMPLE_RATE), '-c:a', 'pcm_f32le', '-f', 'f32le']
     samples = array('f')
+    if HAIKU:
+        with tempfile.TemporaryDirectory() as folder:
+            out, err = os.path.join(folder, 'audio.f32'), os.path.join(folder, 'errors.txt')
+            returncode = _run_ffmpeg_haiku([shutil.which(ffmpeg) or ffmpeg, *cmd[1:], out], err, cancel)
+            if os.path.exists(out):
+                with open(out, 'rb') as f:
+                    data = f.read()
+                samples.frombytes(memoryview(data)[:len(data) // 4 * 4])
+            if returncode != 0 or not len(samples):
+                errors = Path(err).read_bytes() if os.path.exists(err) else b''
+                raise _decode_failed(returncode, errors)
+        return samples
     with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen([*cmd, 'pipe:1'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=errors, env=_child_env(),
                                 startupinfo=_no_window_startupinfo())
         pending = b''
@@ -291,48 +341,94 @@ def _decode(ffmpeg: str, src: str, cancel: threading.Event) -> array:
         returncode = proc.wait()
         if returncode != 0 or not len(samples):
             errors.seek(0)
-            tail = ' / '.join(errors.read().decode('utf-8', 'replace').strip().splitlines()[-5:])
-            if 'No space left' in tail:
-                raise _AddonError(ERR_DISK_FULL, f'Out of disk space while decoding the audio: {tail}')
-            raise _AddonError(ERR_INTERNAL,
-                              f'Could not decode the audio with ffmpeg '
-                              f'(exit {returncode}): {tail or "no output"}')
+            raise _decode_failed(returncode, errors.read())
     if sys.byteorder != 'little':
         samples.byteswap()  # ffmpeg wrote little-endian floats
     return samples
 
 
 # ---------------------------------------------------------------------------
-# The engine: loaded on first use, shared by every request
+# Models: downloaded once, loaded once, shared by every request
 # ---------------------------------------------------------------------------
-_engine: Engine | None = None
-_engine_lock = threading.Lock()
+_model_lock = threading.Lock()   # held for a whole request: one at a time
+_vad: engine.Loaded | None = None
+_recognizer: engine.Loaded | None = None
+_loaded_threads = -1
 
 
-def _load_engine(req_id: str) -> Engine:
-    global _engine
-    with _engine_lock:
-        if _engine is None:
-            assets = _asset_dir()
-            library = assets / _library_name()
-            weights = assets / WEIGHTS_FILE
-            for path in (library, weights):
-                if not path.is_file():
-                    raise _AddonError(ERR_MODEL_MISSING,
-                                      f'{path.name} is missing from the add-on ({path}). '
-                                      f'Reinstall the add-on.')
-            _emit_progress(req_id, 0.1, 'Loading Whistle...')
-            started = time.monotonic()
-            try:
-                _engine = Engine(str(library), str(weights))
-            except (OSError, EngineError) as exc:
-                raise _AddonError(ERR_INTERNAL, f'The Whistle engine failed to load: {exc}') from exc
-            log.info('whistle loaded in %.2fs from %s', time.monotonic() - started, assets)
-        return _engine
+def _download(state: '_Request', weights: spec.Weights, low: float, high: float) -> None:
+    """Fetch `weights` if they are not there yet, reporting progress from low to high."""
+    if engine.weights_present(weights):
+        return
+    last = [0.0]
+
+    def progress(done: int, total: int) -> None:
+        now = time.monotonic()
+        if now - last[0] < 1.0 and done < total:
+            return
+        last[0] = now
+        share = done / total if total else 1.0
+        _emit_progress(state.req_id, low + (high - low) * share,
+                       f'Downloading {weights.name}, once: {done / 1e6:.0f} of {total / 1e6:.0f} MB')
+
+    folder = engine.model_dir(weights)
+    log.info('%s missing in %s; downloading', weights.name, folder)
+    try:
+        engine.ensure_weights(weights, progress, state.cancel.is_set)
+    except engine.Cancelled:
+        raise
+    except engine.DownloadError as exc:
+        raise _AddonError(ERR_NETWORK, f'Could not download {weights.name}: {exc}', retryable=True) from exc
+    except OSError as exc:
+        if getattr(exc, 'errno', None) in _DISK_FULL_ERRNOS:
+            raise _AddonError(ERR_DISK_FULL, f'Out of disk space downloading {weights.name} to {folder} '
+                                             f'(it needs {weights.bytes / 1e6:.0f} MB).') from exc
+        raise
+
+
+def _close_all() -> None:
+    global _vad, _recognizer
+    for loaded in (_vad, _recognizer):
+        engine.close(loaded)
+    _vad = _recognizer = None
+
+
+def _load(weights: spec.Weights | None, family: str, task: str, threads: int) -> engine.Loaded:
+    path = engine.vad_path() if weights is None else engine.model_path(weights)
+    what = 'Silero VAD' if weights is None else weights.name
+    options = dict(weights.session_options) if weights is not None else {
+        # Silero's options go without the family's name in front.
+        'min_silence_duration_ms': str(spec.MIN_SILENCE_MS),
+        'speech_pad_ms': str(spec.SPEECH_PAD_MS),
+    }
+    started = time.monotonic()
+    try:
+        loaded = engine.load(path, family, task, threads, options, what)
+    except engine.EngineError as exc:
+        raise _AddonError(ERR_INTERNAL, f'{what} could not be loaded: {exc}') from exc
+    log.info('%s loaded in %.1fs, %d threads%s', what, time.monotonic() - started, loaded.threads,
+             f' on CPUs {loaded.cpus[0]}-{loaded.cpus[-1]} (the performance cores)' if loaded.cpus else '')
+    return loaded
+
+
+def _models(state: '_Request', threads: int) -> None:
+    """Make sure Whistle and Silero VAD are downloaded and loaded. The caller holds _model_lock."""
+    global _vad, _recognizer, _loaded_threads
+    if threads != _loaded_threads:
+        _close_all()
+        _loaded_threads = threads
+    _download(state, spec.WHISTLE, 0.0, 0.15)
+    if state.cancel.is_set():
+        raise _Cancelled()
+    if _recognizer is None:
+        _emit_progress(state.req_id, 0.16, f'Loading {spec.WHISTLE.name}...')
+        _recognizer = _load(spec.WHISTLE, spec.ASR_FAMILY, 'asr', threads)
+    if _vad is None:
+        _vad = _load(None, spec.VAD_FAMILY, 'vad', threads)
 
 
 # ---------------------------------------------------------------------------
-# The request
+# Requests
 # ---------------------------------------------------------------------------
 class _Request:
     def __init__(self, req_id: str):
@@ -345,104 +441,29 @@ _active: dict[str, _Request] = {}
 _active_lock = threading.Lock()
 
 
-def _handle_transcribe(state: _Request, params: dict) -> None:
-    req_id = state.req_id
-    options = params.get('options')
-    if not isinstance(options, dict):
-        options = {}
-    audio_path = params.get('audio_path')
-    if not isinstance(audio_path, str) or not audio_path.strip():
-        _emit_error(req_id, ERR_BAD_PARAMS, 'audio_path is required')
-        return
-    if not os.path.isfile(audio_path):
-        _emit_error(req_id, ERR_BAD_PARAMS, f'audio_path is not a file: {audio_path!r}')
-        return
-    try:
-        language = _resolve_language(params.get('language'))
-        keywords = _resolve_keywords(options)
-    except _AddonError as exc:
-        _emit_error(req_id, exc.code, exc.message)
-        return
-    ffmpeg = _find_ffmpeg()
-    if not ffmpeg:
-        _emit_error(req_id, ERR_BAD_PARAMS,
-                    'ffmpeg not found. Set SUBTITLD_FFMPEG_EXECUTABLE or put ffmpeg on PATH.')
-        return
+def _outcome_of(exc: BaseException, req_id: str, what: str, ram_gb: float = 4.0) -> tuple:
+    """The error frame for an exception that ended a request."""
+    if isinstance(exc, _Cancelled):
+        log.info('%s %s: cancelled', what, req_id)
+        return ('error', ERR_CANCELLED, 'cancelled', False)
+    if isinstance(exc, _AddonError):
+        log.warning('%s %s failed: [%s] %s', what, req_id, exc.code, exc.message)
+        return ('error', exc.code, exc.message, exc.retryable)
+    if isinstance(exc, MemoryError):
+        return ('error', ERR_OOM, f'Out of memory. This needs about {ram_gb:g} GB free; close other programs '
+                                  f'and try again.', False)
+    if isinstance(exc, engine.EngineError):
+        log.warning('%s %s failed in audio.cpp: %s', what, req_id, exc)
+        if 'out of memory' in str(exc).lower():
+            return ('error', ERR_OOM, f'Out of memory: {exc}', False)
+        return ('error', ERR_INTERNAL, str(exc), False)
+    if isinstance(exc, OSError) and getattr(exc, 'errno', None) in _DISK_FULL_ERRNOS:
+        return ('error', ERR_DISK_FULL, f'Out of disk space: {exc}', False)
+    log.error('%s %s failed', what, req_id, exc_info=exc)
+    return ('error', ERR_INTERNAL, f'{type(exc).__name__}: {exc}', False)
 
-    outcome: tuple = ('error', ERR_INTERNAL, 'no outcome', False)
-    try:
-        log.info('transcribe %s: language=%s keywords=%d', req_id, language or 'auto', len(keywords))
-        if state.cancel.is_set():
-            raise _Cancelled()
 
-        # 1. Decode: 0.00 -> 0.05
-        _emit_progress(req_id, 0.0, 'Decoding audio...')
-        samples = _decode(ffmpeg, audio_path, state.cancel)
-        duration = len(samples) / float(SAMPLE_RATE)
-        if state.cancel.is_set():
-            raise _Cancelled()
-        _emit_progress(req_id, 0.05, 'Decoded audio')
-
-        if len(samples) < _MIN_SAMPLES:
-            log.info('transcribe %s: %.3fs of audio, nothing to transcribe', req_id, duration)
-            segments: list[dict] = []
-            detected = language or ''
-        else:
-            # 2. Engine: 0.05 -> 0.20, then transcribe window by window: 0.20 -> 1.00
-            engine = _load_engine(req_id)
-            if state.cancel.is_set():
-                raise _Cancelled()
-            _emit_progress(req_id, 0.2, 'Transcribing...')
-            started = time.monotonic()
-            ranges = windows(samples)
-            words: list[dict] = []
-            detected = language or ''
-            for begin, end in ranges:
-                if end - begin < _MIN_SAMPLES:
-                    continue
-                result = engine.transcribe(samples[begin:end], language=detected or None,
-                                           keywords=keywords)
-                offset = begin / float(SAMPLE_RATE)
-                window_words = result.get('words') or []
-                text = str(result.get('text') or '').strip()
-                if window_words:
-                    words.extend({**w, 'start': float(w.get('start') or 0.0) + offset,
-                                  'end': float(w.get('end') or w.get('start') or 0.0) + offset}
-                                 for w in window_words)
-                elif text:
-                    words.append({'word': text, 'start': offset, 'end': end / float(SAMPLE_RATE)})
-                if not detected and (window_words or text):
-                    # The first window with speech names the language for the rest.
-                    detected = str(result.get('language') or '')
-                if state.cancel.is_set():
-                    raise _Cancelled()
-                _emit_progress(req_id, 0.2 + 0.8 * end / len(samples), 'Transcribing...')
-            log.info('transcribe %s: %.1fs of audio in %d windows, %.2fs', req_id, duration,
-                     len(ranges), time.monotonic() - started)
-            segments = words_to_segments(words, duration)
-        if state.cancel.is_set():
-            raise _Cancelled()
-        outcome = ('result', {
-            'segments': segments,
-            'duration_sec': round(duration, 3),
-            'model': MODEL_ID,
-            'language': detected,
-        })
-    except _Cancelled:
-        log.info('transcribe %s: cancelled', req_id)
-        outcome = ('error', ERR_CANCELLED, 'cancelled', False)
-    except _AddonError as exc:
-        log.warning('transcribe %s failed: [%s] %s', req_id, exc.code, exc.message)
-        outcome = ('error', exc.code, exc.message, exc.retryable)
-    except EngineError as exc:
-        log.warning('transcribe %s failed in the engine: %s', req_id, exc)
-        outcome = ('error', ERR_INTERNAL, f'Whistle failed: {exc}', False)
-    except MemoryError:
-        outcome = ('error', ERR_OOM, 'Out of memory while transcribing. Try a shorter file.', False)
-    except Exception as exc:  # noqa: BLE001 — every path must end in one terminal frame
-        log.exception('transcribe %s failed', req_id)
-        outcome = ('error', ERR_INTERNAL, f'{type(exc).__name__}: {exc}', False)
-
+def _finish(req_id: str, outcome: tuple) -> None:
     if outcome[0] == 'result':
         _emit_progress(req_id, 1.0, '')
         _emit_result(req_id, outcome[1])
@@ -450,14 +471,121 @@ def _handle_transcribe(state: _Request, params: dict) -> None:
         _emit_error(req_id, *outcome[1:])
 
 
-def _spawn(req_id: str, target, *args) -> None:
+def _audio_of(state: '_Request', params: dict) -> tuple[str, str] | None:
+    """(audio_path, ffmpeg), or None after sending the error."""
+    audio_path = params.get('audio_path')
+    if not isinstance(audio_path, str) or not audio_path.strip():
+        _emit_error(state.req_id, ERR_BAD_PARAMS, 'audio_path is required')
+        return None
+    if not os.path.isfile(audio_path):
+        _emit_error(state.req_id, ERR_BAD_PARAMS, f'audio_path is not a file: {audio_path!r}')
+        return None
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        _emit_error(state.req_id, ERR_BAD_PARAMS,
+                    'ffmpeg not found. Set SUBTITLD_FFMPEG_EXECUTABLE or put ffmpeg on PATH.')
+        return None
+    return audio_path, ffmpeg
+
+
+def _handle_transcribe(state: _Request, params: dict) -> None:
+    req_id = state.req_id
+    options = _options(params.get('options'))
+    asked = _language_code(params.get('language'))
+    if asked and asked not in spec.LANGUAGES:
+        _emit_error(req_id, ERR_UNSUPPORTED_LANGUAGE,
+                    f'Whistle transcribes {", ".join(spec.LANGUAGES)}, not {params.get("language")!r}.')
+        return
+    weights = spec.WHISTLE
+    found = _audio_of(state, params)
+    if found is None:
+        return
+    audio_path, ffmpeg = found
+
+    outcome: tuple = ('error', ERR_INTERNAL, 'no outcome', False)
+    try:
+        log.info('transcribe %s: %s, language %s, one per sentence=%s', req_id, weights.name,
+                 asked or 'detected', options['slice_by_phrases'])
+        _emit_progress(req_id, 0.0, f'Waiting for {weights.name}...')
+        with _model_lock:
+            if state.cancel.is_set():
+                raise _Cancelled()
+            _models(state, options['threads'])
+            _emit_progress(req_id, 0.18, 'Reading the sound...')
+            samples = _decode(ffmpeg, audio_path, state.cancel)
+            duration = len(samples) / float(SAMPLE_RATE)
+            if state.cancel.is_set():
+                raise _Cancelled()
+            _emit_progress(req_id, 0.2, 'Finding the pauses...')
+            spans = engine.speech(_vad, samples) if len(samples) >= _MIN_SAMPLES else []
+            cuts = timing.windows(samples, spans, SAMPLE_RATE, spec.WINDOW_MAX_SEC, spec.WINDOW_MIN_SEC)
+            cuts = [(a, b) for a, b in cuts if b - a >= _MIN_SAMPLES and not timing.silent(samples, a, b)]
+            # Whistle writes words, often "Thank you.", into music and noise:
+            # a window where Silero VAD heard no speech is left out.
+            cuts = [(a, b) for a, b in cuts if timing.speech_in(spans, a, b) >= spec.MIN_SPEECH_SEC * SAMPLE_RATE]
+            log.info('transcribe %s: %.1f s of sound, %d windows, VAD heard %.1f s of speech', req_id, duration,
+                     len(cuts), sum(b - a for a, b in spans) / SAMPLE_RATE)
+            started = time.monotonic()
+            segments, heard = _transcribe_windows(state, samples, cuts, spans, asked or None,
+                                                  options['slice_by_phrases'])
+            took = time.monotonic() - started
+        log.info('transcribe %s: %d cues in %.1f s (real-time factor %.2f)', req_id, len(segments), took,
+                 took / duration if duration else 0.0)
+        outcome = ('result', {
+            'segments': segments,
+            'duration_sec': round(duration, 3),
+            'model': weights.key,
+            'language': asked or heard or '',
+        })
+    except BaseException as exc:  # noqa: BLE001 — every path must end in one terminal frame
+        outcome = _outcome_of(exc, req_id, 'transcribe', spec.RAM_GB)
+    _finish(req_id, outcome)
+
+
+def _transcribe_windows(state: _Request, samples: array, cuts: list, spans: list, language: str | None,
+                        by_sentence: bool) -> tuple[list[dict], str]:
+    """The cues of every window, sent as partials as they are finished, and the
+    language Whistle heard most."""
+    req_id = state.req_id
+    view = memoryview(samples)
+    segments: list[dict] = []
+    words: list[dict] = []   # timed words not yet in a finished cue
+    heard: dict[str, int] = {}
+    done = 0
+    total = sum(b - a for a, b in cuts) or 1
+    for begin, end in cuts:
+        if state.cancel.is_set():
+            raise _Cancelled()
+        text, found = engine.transcribe(_recognizer, array('f', view[begin:end]), language)
+        tokens = text.split()
+        if found:
+            heard[found] = heard.get(found, 0) + len(tokens)
+        for token, (start, stop) in zip(tokens, timing.place(tokens, spans, begin, end, SAMPLE_RATE)):
+            words.append({'word': token, 'start': start, 'end': stop})
+        # Every cue of the words so far but the last is finished: send those.
+        cues = words_to_segments(words, 0.0, by_sentence=by_sentence, pause_sec=PAUSE_SEC)
+        if len(cues) > 1:
+            for cue in cues[:-1]:
+                segments.append(cue)
+                _emit_partial(req_id, cue)
+            kept = len(cues[-1]['words'])
+            words = words[-kept:]
+        done += end - begin
+        _emit_progress(req_id, 0.2 + 0.8 * done / total, 'Transcribing...')
+    for cue in words_to_segments(words, 0.0, by_sentence=by_sentence, pause_sec=PAUSE_SEC):
+        segments.append(cue)
+        _emit_partial(req_id, cue)
+    return segments, max(heard, key=heard.get) if heard else ''
+
+
+def _spawn(req_id: str, target, params: dict) -> None:
     state = _Request(req_id)
     with _active_lock:
         _active[req_id] = state
 
     def _run():
         try:
-            target(state, *args)
+            target(state, params)
         except BaseException:  # noqa: BLE001
             log.exception('worker crashed')
             tail = traceback.format_exc().strip().splitlines()[-1]
@@ -466,7 +594,7 @@ def _spawn(req_id: str, target, *args) -> None:
             with _active_lock:
                 _active.pop(req_id, None)
 
-    thread = threading.Thread(target=_run, name=f'whistle-{req_id}', daemon=True)
+    thread = threading.Thread(target=_run, name=f'{ADDON_ID}-{req_id}', daemon=True)
     state.thread = thread
     thread.start()
 
@@ -480,13 +608,9 @@ def _send_hello() -> None:
         'protocol': PROTOCOL_VERSION,
         'addon': ADDON_ID,
         'version': ADDON_VERSION,
-        'capabilities': [{
-            'task': 'asr.transcribe',
-            'languages': list(LANGUAGES),
-            # Batch transcription only: the live `asr.stream` task is not offered.
-            'streaming': False,
-            'voice_clone': False,
-        }],
+        'capabilities': [
+            {'task': TASK_TRANSCRIBE, 'languages': list(spec.LANGUAGES), 'streaming': False},
+        ],
     })
 
 
@@ -534,11 +658,11 @@ def _main_loop() -> int:
                 state.cancel.set()
             continue
 
-        if ftype == 'asr.transcribe':
+        if ftype == TASK_TRANSCRIBE:
             req_id = frame.get('id')
             params = frame.get('params')
             if not isinstance(req_id, str) or not req_id:
-                log.warning('asr.transcribe without id')
+                log.warning('%s without id', ftype)
                 continue
             if params is None:
                 params = {}
@@ -571,19 +695,58 @@ def _stop_workers(budget_sec: float = 3.5) -> bool:
     return not any(s.thread is not None and s.thread.is_alive() for s in states)
 
 
+def _self_test() -> int:
+    """Exercise what the frozen bundle needs to transcribe, short of a recording.
+
+    Loads audio.cpp and finds both families in it, runs Silero VAD (its
+    weights are in the archive) on a second of tone, and makes the TLS context
+    a download uses. A library or module left out of the bundle then fails
+    the build instead of the user's first transcription.
+    """
+    import math
+    import ssl
+
+    families = engine.families()
+    for family in (spec.ASR_FAMILY, spec.VAD_FAMILY):
+        if family not in families:
+            raise SystemExit(f'audio.cpp has no {family} family, only {families}')
+    vad = engine.load(engine.vad_path(), spec.VAD_FAMILY, 'vad', 2)
+    try:
+        tone = array('f', (0.3 * math.sin(2 * math.pi * 220 * i / SAMPLE_RATE) for i in range(SAMPLE_RATE)))
+        spans = engine.speech(vad, tone)
+    finally:
+        engine.close(vad)
+    report = {
+        'ok': True,
+        'version': ADDON_VERSION,
+        'runtime': engine.runtime_version(),
+        'families': families,
+        'vad_spans': len(spans),
+        'threads': engine.default_threads(),
+        'performance_cpus': engine.performance_cpus(),
+        'models': {spec.WHISTLE.key: engine.weights_present(spec.WHISTLE)},
+        'openssl': ssl.OPENSSL_VERSION,
+    }
+    engine._ssl_context()
+    print(json.dumps(report), file=sys.__stdout__, flush=True)
+    return 0
+
+
 def main() -> int:
-    _claim_protocol_stdio()
+    if '--version' in sys.argv[1:]:
+        print(f'{ADDON_ID}-addon {ADDON_VERSION}')
+        return 0
     logging.basicConfig(
-        level=(_env('WHISTLE_ADDON_LOG_LEVEL') or 'INFO').upper(),
+        level=(os.environ.get(f'{spec.ENV_PREFIX}_ADDON_LOG_LEVEL') or 'INFO').strip().upper(),
         format='%(asctime)s %(levelname)s %(name)s: %(message)s',
         stream=sys.stderr,
     )
-    log.info('whistle-addon %s on %s %s, python %s',
+    tls.configure_ca_bundle()
+    if '--self-test' in sys.argv[1:]:
+        return _self_test()
+    _claim_protocol_stdio()
+    log.info('%s-addon %s on %s %s, python %s', ADDON_ID,
              ADDON_VERSION, platform.system(), platform.machine(), platform.python_version())
-    if _find_ffmpeg() is None:
-        # Not fatal: better to appear in the engine list and fail the first
-        # request with a clear message than to vanish from the UI.
-        log.warning('ffmpeg not found; requests will fail until one is available')
 
     _send_hello()
     rc = 1
@@ -597,9 +760,9 @@ def main() -> int:
     finally:
         stopped = _stop_workers()
     if not stopped:
-        # A worker is still inside the engine. Normal teardown would free state
-        # under it, so leave without teardown.
-        log.warning('a transcription is still running; exiting without cleanup')
+        # A worker is still inside audio.cpp (a stretch of speech, or loading a model).
+        # Normal teardown could free what it is using, so leave without it.
+        log.warning('a request is still running; exiting without cleanup')
         try:
             sys.stderr.flush()
         finally:

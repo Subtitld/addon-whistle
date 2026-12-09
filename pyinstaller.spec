@@ -4,59 +4,52 @@
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-Produces `dist/whistle-addon/` (launcher + `_internal/`). The release step
-copies it to `bin/` inside the archive, next to manifest.json.
-
-The engine library and the weights are collected into `_internal/assets/`.
-Run tools/fetch_assets.py first: it places both there, verified by sha256.
+Produces `dist/whistle-addon/` (launcher + `_internal/`): the add-on's own
+code on CPython's standard library, audio.cpp in `_internal/audiocpp/`, and
+Silero VAD's weights in `_internal/framework/models/silero_vad/` (the other
+models download when first needed). The release step
+copies the folder to `bin/` inside the archive, next to manifest.json.
 
 Run from the add-on root:
 
-    python tools/fetch_assets.py
+    python tools/build_native.py      # Linux: tools/build_native_linux.sh
     pyinstaller pyinstaller.spec --noconfirm
+    dist/whistle-addon/whistle-addon --self-test
 """
 
 # ruff: noqa: F821  # PyInstaller injects Analysis/PYZ/EXE/COLLECT at runtime.
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 SPEC_ROOT = Path(SPECPATH).resolve()
 ASSETS = SPEC_ROOT / 'build' / 'assets'
+PACKAGE = SPEC_ROOT / 'whistle_addon'
+_PLATFORM = {'win32': 'windows', 'darwin': 'macos'}.get(sys.platform, 'linux')
 
-if sys.platform == 'darwin':
-    _library_name = 'libneedle3.dylib'
-elif sys.platform == 'win32':
-    _library_name = 'libneedle3.dll'
-else:
-    _library_name = 'libneedle3.so'
-
-# Fail the build, loudly, if an asset is missing. Otherwise the frozen add-on
-# would answer the handshake and then fail the first transcription.
-_MISSING = [name for name in (_library_name, 'whistle.cact') if not (ASSETS / name).is_file()]
+# Fail the build, loudly, if the runtime is missing. Otherwise the frozen
+# add-on would answer the handshake and then fail the first request.
+try:
+    _NATIVE = json.loads((ASSETS / 'native.json').read_text(encoding='utf-8'))
+except OSError:
+    raise SystemExit(f'FATAL: no {ASSETS / "native.json"}. Run `python tools/build_native.py` first.')
+if _NATIVE['platform'] != _PLATFORM:
+    raise SystemExit(f'FATAL: build/assets holds the {_NATIVE["platform"]} runtime, not {_PLATFORM}\'s')
+_FILES = [*_NATIVE['files'], 'native.json']
+_MISSING = [name for name in _FILES if not (ASSETS / name).is_file()]
 if _MISSING:
-    raise SystemExit(f'FATAL: missing {", ".join(_MISSING)} in {ASSETS}. '
-                     f'Run `python tools/fetch_assets.py` first.')
-
-binaries = [(str(ASSETS / _library_name), 'assets')]
-datas = [(str(ASSETS / 'whistle.cact'), 'assets')]
+    raise SystemExit(f'FATAL: build/assets lacks {", ".join(_MISSING)}. Run `python tools/build_native.py` again.')
 
 
 # ---------------------------------------------------------------------------
-# libexpat sanity check (from addon-whispercpp).
-#
-# PyInstaller bundles whatever expat it resolved on the build host, for
-# CPython's pyexpat. If that host has an OLD expat shadowing the distro one
-# (for example a hand-built 2.5.0 in /usr/local/lib), the frozen binary dies
-# before reaching Python:
-#     Failed to load libpython3.x.so: undefined symbol: XML_SetReparseDeferralEnabled
-# Dropping the bundled copy is not a fix either, because the same stale system
-# copy is then used. So verify the bundled copy exports the symbol libpython
-# needs, and substitute a known-good system copy if it does not.
+# libexpat sanity check (from addon-whispercpp): a stale expat on the build
+# host makes the frozen binary die before Python starts.
 # ---------------------------------------------------------------------------
 _EXPAT_SYMBOL = 'XML_SetReparseDeferralEnabled'
 
@@ -77,55 +70,47 @@ def _fix_libexpat(entries):
     for entry in entries:
         name = entry[0] if entry else ''
         src = entry[1] if len(entry) > 1 else ''
-        if not os.path.basename(name).startswith('libexpat.so'):
+        if not os.path.basename(name).startswith('libexpat.so') or _exports_symbol(src, _EXPAT_SYMBOL):
             out.append(entry)
             continue
-        if _exports_symbol(src, _EXPAT_SYMBOL):
-            out.append(entry)
-            continue
-        replacement = None
-        for cand in ('/usr/lib/x86_64-linux-gnu/libexpat.so.1',
-                     '/usr/lib64/libexpat.so.1',
+        for cand in ('/usr/lib/x86_64-linux-gnu/libexpat.so.1', '/usr/lib64/libexpat.so.1',
                      '/lib/x86_64-linux-gnu/libexpat.so.1'):
             if os.path.exists(cand) and _exports_symbol(cand, _EXPAT_SYMBOL):
-                replacement = cand
+                print(f'WARNING: {src} lacks {_EXPAT_SYMBOL}; substituting {cand}')
+                out.append((name, cand) + tuple(entry[2:]))
                 break
-        if replacement:
-            print(f'WARNING: build host libexpat at {src} lacks {_EXPAT_SYMBOL}; '
-                  f'substituting {replacement}')
-            out.append((name, replacement) + tuple(entry[2:]))
         else:
-            print(f'ERROR: bundled libexpat lacks {_EXPAT_SYMBOL} and no good '
-                  f'system copy was found. The frozen binary will not start. '
-                  f'Fix the build host (a stale expat in /usr/local/lib is the '
-                  f'usual cause).')
+            print(f'ERROR: bundled libexpat lacks {_EXPAT_SYMBOL}; the frozen binary will not start.')
             out.append(entry)
     return out
 
 
 a = Analysis(
-    [str(SPEC_ROOT / 'whistle_addon' / '__main__.py')],
+    [str(PACKAGE / '__main__.py')],
     pathex=[str(SPEC_ROOT)],
-    binaries=binaries,
-    datas=datas,
+    binaries=[],
+    datas=[],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
         'PySide6', 'PyQt6', 'PyQt5', 'tkinter', 'Tkinter', '_tkinter',
-        'numpy', 'setuptools', 'pkg_resources', 'unittest', 'pydoc_data', 'pytest',
-        # Nothing in the add-on uses the network. Keep these out of the bundle.
-        'huggingface_hub', 'requests', 'urllib3', 'certifi',
+        'numpy', 'torch', 'torchaudio', 'onnxruntime', 'setuptools', 'pkg_resources', 'unittest', 'pydoc_data',
+        'pytest', 'huggingface_hub', 'requests', 'urllib3', 'certifi',
         # Standard modules the add-on never calls, reached only through
-        # optional imports (shutil's archive formats, random's hash fallback).
-        # Each one would bring a native library, and with it a licence to
-        # ship: OpenSSL, bzip2, xz, zstd, libmpdec. tests/test_installed.py
-        # runs the frozen binary end to end, so a module that turns out to be
-        # needed fails the release build, not the user.
-        'ssl', '_ssl', 'hashlib', '_hashlib',
+        # optional imports (shutil's archive formats, random's hash fallback,
+        # uuid). Each would bring a native library, and with it a licence to
+        # ship: bzip2, xz, zstd, libmpdec, libuuid, SQLite. ssl and hashlib
+        # stay: the model downloads over HTTPS and is checked by sha256, so
+        # OpenSSL ships. tests/test_installed.py runs the frozen binary end to
+        # end, so a module that turns out to be needed fails the release
+        # build, not the user.
         'bz2', '_bz2', 'lzma', '_lzma', 'compression', '_zstd',
-        'decimal', '_decimal', '_pydecimal',
+        'decimal', '_decimal', '_pydecimal', '_uuid', 'sqlite3', '_sqlite3',
+        # GPL (readline) and ncurses: for interactive terminals, which the
+        # add-on never has.
+        'readline', 'curses', '_curses', '_curses_panel',
     ],
     noarchive=False,
 )
@@ -164,3 +149,18 @@ coll = COLLECT(
     upx_exclude=[],
     name='whistle-addon',
 )
+
+# audio.cpp (and Silero VAD's weights) is loaded by the add-on with ctypes from a
+# path it knows, so it is
+# copied in after COLLECT rather than handed to PyInstaller. Given to
+# PyInstaller, even as data, the libraries are reclassified as binaries, their
+# dependencies are collected beside them and on macOS they are re-signed.
+# Copied here, they stay byte for byte as built, each finding the others in
+# its own folder.
+_out = Path(DISTPATH) / 'whistle-addon' / '_internal'
+for _folder in ('audiocpp', 'framework'):
+    if (_out / _folder).exists():
+        shutil.rmtree(_out / _folder)
+for _name in _FILES:
+    (_out / _name).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ASSETS / _name, _out / _name)

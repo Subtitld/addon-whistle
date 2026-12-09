@@ -8,6 +8,6 @@ The package exists so the entry point can run both from source
 (`bin/whistle-addon`).
 """
 
-__version__ = '26.10.1'
+__version__ = '26.12.1'
 ADDON_ID = 'whistle'
 PROTOCOL_VERSION = 1
